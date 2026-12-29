@@ -1,0 +1,24 @@
+[package]
+name = "kordet-gui"
+description = "Native GPU-accelerated desktop app for Kordet (mayank.kordet) built with GPUI + gpui-kit."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kordet-gui"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+gpui-kit.workspace = true
+kordet-core.workspace = true
+kordet-r2-setup.workspace = true
+kordet-theme.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

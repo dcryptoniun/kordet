@@ -5,6 +5,8 @@ members = [
     "crates/kordet-r2-setup",
     "crates/kordet-theme",
     "crates/kordet-cli",
+    "crates/kordet-gui",
+    "crates/kordet-portal",
 ]
 
 [workspace.package]
