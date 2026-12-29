@@ -1,6 +1,6 @@
 //! Transfer manifest schema and Cloudflare R2 storage cost estimation.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Current manifest format version.
@@ -46,8 +46,8 @@ pub struct TransferManifest {
     pub total_parts: u32,
     /// Hex-encoded binary `BLAKE3` Merkle root over ordered chunk plaintext hashes.
     pub merkle_root: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
     pub parts: Vec<PartRecord>,
 }
 

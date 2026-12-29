@@ -361,3 +361,103 @@ async fn test_e2e_directory_virtual_tar_roundtrip() {
         vec![22u8; 60_000]
     );
 }
+
+#[tokio::test]
+async fn test_e2e_anonymous_presigned_download_no_credentials() {
+    let mock = MockS3::default();
+    let endpoint = start_mock_s3(mock).await;
+    let engine = make_engine(&endpoint);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_file = dir.path().join("deliverable.mov");
+    let payload: Vec<u8> = (0..(120 * 1024)).map(|i| ((i * 13) % 253) as u8).collect();
+    fs::write(&src_file, &payload).unwrap();
+
+    let up = engine
+        .send_path(
+            &src_file,
+            SendOptions {
+                chunk_size_override: Some(32 * 1024),
+                concurrency: 4,
+                encrypt: true,
+                embed_presigned_download: true,
+                ..Default::default()
+            },
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let link = ShareLink::parse(&up.share_link).unwrap();
+    assert!(link.has_presigned_download());
+
+    // Download using ONLY the share link and an empty local StateStore (zero S3 credentials!).
+    let receiver_state = StateStore::open_in_memory().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let dl = kordet_core::download_from_presigned_link(
+        &link,
+        out_dir.path(),
+        &receiver_state,
+        DownloadOptions::default(),
+        None,
+        CancelToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dl.merkle_root, up.merkle_root);
+    assert_eq!(fs::read(&dl.output_path).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_e2e_100_small_files_virtual_tar() {
+    let mock = MockS3::default();
+    let endpoint = start_mock_s3(mock).await;
+    let engine = make_engine(&endpoint);
+
+    let src_root = tempfile::tempdir().unwrap();
+    let batch = src_root.path().join("tiny_assets");
+    for i in 0..100u32 {
+        let sub = batch.join(format!("dir_{}", i % 5));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join(format!("asset_{i:03}.txt")),
+            format!("payload-{i}"),
+        )
+        .unwrap();
+    }
+
+    let up = engine
+        .send_path(
+            &batch,
+            SendOptions {
+                chunk_size_override: Some(32 * 1024),
+                concurrency: 4,
+                encrypt: true,
+                ..Default::default()
+            },
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let link = ShareLink::parse(&up.share_link).unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let dl = engine
+        .download_transfer(
+            &link,
+            out_dir.path(),
+            DownloadOptions::default(),
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl.extracted_files, Some(100));
+    assert_eq!(
+        fs::read_to_string(dl.output_path.join("dir_2/asset_042.txt")).unwrap(),
+        "payload-42"
+    );
+}

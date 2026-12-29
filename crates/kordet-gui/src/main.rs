@@ -1,27 +1,32 @@
 //! **Kordet Desktop App (`mayank.kordet`)**
 //!
 //! Native GPU-accelerated UI built with **GPUI** and **`gpui-kit`**:
-//! - Dropzone Home (drag-and-drop canvas, Expiry, Encryption, Bandwidth Cap)
-//! - Active Transfer Deck ("Braid" View visualizing 8 parallel BLAKE3-verified lanes)
-//! - Receive / Download View (paste link, pick destination, parallel Range download)
-//! - History & Bucket Manager (active links, expiry countdown, R2 cost estimate, Delete Now)
+//! - Dropzone Home (OS drag-and-drop canvas, Expiry, Encryption, Presigned Link, Bandwidth Cap)
+//! - Active Transfer Deck (animated 8-lane "Braid" View, Pause/Resume/Cancel, Copy Share Link)
+//! - Receive / Download View (supports credential-free presigned links & profile downloads)
+//! - History & Bucket Manager (expiry countdown, R2 cost estimate, Resume, Delete Now)
+//! - In-App Setup Wizard (Cloudflare R2 token helper + manual S3-compatible profile saving)
 //! - Theme Switcher (`Obsidian`, `Paper`, `Nordic Slate`, `Tokyo Night`, `High-Contrast` + JSON)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme_bridge;
 
-use chrono::Utc;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use jiff::Timestamp;
 use kordet_core::{
-    CancelToken, DownloadOptions, S3Client, SendOptions, ShareLink, StateStore, TransferEngine,
-    TransferEvent, TransferRecord, estimate_r2_cost_usd, format_bytes, format_duration,
+    CancelToken, DownloadOptions, S3Client, SendOptions, ShareLink, StateStore, StorageConfig,
+    TransferEngine, TransferEvent, TransferRecord, TransferStatus, download_from_presigned_link,
+    estimate_r2_cost_usd, format_bytes, format_duration,
 };
-use kordet_r2_setup::{CLOUDFLARE_TOKEN_SETUP_URL, KordetConfig, SmartCredentialStore};
+use kordet_r2_setup::{
+    CLOUDFLARE_TOKEN_SETUP_URL, KordetConfig, ProviderKind, SmartCredentialStore, StorageProfile,
+};
 use kordet_theme::{KordetTheme, default_themes_dir, load_all_themes};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +35,33 @@ use tokio::sync::mpsc;
 
 pub const APP_ID: &str = "mayank.kordet";
 const LANE_COUNT: usize = 8;
+const KORDET_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/kordet.svg");
+const KORDET_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/kordet.png");
+
+/// Combines `gpui_kit::assets::AllAssets` with Kordet's bundled brand icons.
+struct KordetAssets;
+
+impl AssetSource for KordetAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "icons/kordet.svg" {
+            return Ok(Some(Cow::Borrowed(KORDET_ICON_SVG)));
+        }
+        if path == "icons/kordet.png" {
+            return Ok(Some(Cow::Borrowed(KORDET_ICON_PNG)));
+        }
+        AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = AllAssets.list(path).unwrap_or_default();
+        for custom in ["icons/kordet.svg", "icons/kordet.png"] {
+            if custom.starts_with(path) {
+                items.push(custom.into());
+            }
+        }
+        Ok(items)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -37,6 +69,7 @@ enum NavTab {
     ActiveDeck,
     Receive,
     History,
+    Setup,
     Themes,
 }
 
@@ -101,6 +134,7 @@ struct LaneTelemetry {
 #[derive(Debug, Clone, Default)]
 struct ActiveTransferUi {
     transfer_id: Option<String>,
+    source_path: Option<PathBuf>,
     source_name: String,
     direction_label: String,
     share_link: Option<String>,
@@ -111,6 +145,7 @@ struct ActiveTransferUi {
     speed_bps: f64,
     eta_secs: Option<u64>,
     running: bool,
+    paused: bool,
     completed: bool,
     error: Option<String>,
     lanes: [LaneTelemetry; LANE_COUNT],
@@ -122,16 +157,29 @@ struct SharedEngineState {
     toast: Arc<Mutex<Option<String>>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SetupDraft {
+    profile_name: String,
+    endpoint: String,
+    region: String,
+    bucket: String,
+    access_key_id: String,
+    secret_access_key: String,
+}
+
 struct KordetApp {
     tab: NavTab,
     themes: Vec<KordetTheme>,
     active_theme_idx: usize,
     expiry: ExpiryChoice,
     encrypt: bool,
+    presigned_link: bool,
     rate_cap: RateCapChoice,
     drop_hovered: bool,
+    pulse_tick: u64,
     receive_link: String,
     receive_dest: PathBuf,
+    setup_draft: SetupDraft,
     config: KordetConfig,
     history: Vec<TransferRecord>,
     active_ui: ActiveTransferUi,
@@ -160,7 +208,7 @@ impl KordetApp {
         );
         let shared = SharedEngineState::default();
 
-        // Periodically sync telemetry from background Tokio transfers into GPUI render state.
+        // Sync background transfer telemetry & animate active Braid lanes at ~8 fps when streaming.
         let shared_poll = shared.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -172,10 +220,14 @@ impl KordetApp {
                     let toast = shared_poll.toast.lock().unwrap().clone();
                     let changed = snapshot.bytes_done != app.active_ui.bytes_done
                         || snapshot.running != app.active_ui.running
+                        || snapshot.paused != app.active_ui.paused
                         || snapshot.completed != app.active_ui.completed
                         || snapshot.error != app.active_ui.error
                         || toast != app.toast;
-                    if changed {
+                    if snapshot.running {
+                        app.pulse_tick = app.pulse_tick.wrapping_add(1);
+                    }
+                    if changed || snapshot.running {
                         app.active_ui = snapshot;
                         app.toast = toast;
                         if app.active_ui.completed {
@@ -199,10 +251,17 @@ impl KordetApp {
             active_theme_idx,
             expiry: ExpiryChoice::D7,
             encrypt: config.default_encrypt,
+            presigned_link: true,
             rate_cap: RateCapChoice::Unlimited,
             drop_hovered: false,
+            pulse_tick: 0,
             receive_link: String::new(),
             receive_dest,
+            setup_draft: SetupDraft {
+                profile_name: "default".into(),
+                region: "auto".into(),
+                ..Default::default()
+            },
             config,
             history,
             active_ui: ActiveTransferUi::default(),
@@ -235,12 +294,13 @@ impl KordetApp {
         self.toast = Some(s);
     }
 
-    fn start_upload(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn start_upload(&mut self, path: PathBuf, resume_id: Option<String>, cx: &mut Context<Self>) {
         let creds = SmartCredentialStore::default();
         let storage = match self.config.resolve_storage_config(None, &creds) {
             Ok(s) => s,
             Err(err) => {
                 self.set_toast(format!("Setup required: {err}"));
+                self.tab = NavTab::Setup;
                 cx.notify();
                 return;
             }
@@ -267,25 +327,35 @@ impl KordetApp {
         self.cancel_token = Some(cancel.clone());
         self.tab = NavTab::ActiveDeck;
 
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "transfer".into());
+
         let shared = self.shared.clone();
         {
             let mut st = shared.active.lock().unwrap();
             *st = ActiveTransferUi {
-                source_name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "transfer".into()),
-                direction_label: "UPLOADING".into(),
+                transfer_id: resume_id.clone(),
+                source_path: Some(path.clone()),
+                source_name: name.clone(),
+                direction_label: if resume_id.is_some() {
+                    "RESUMING UPLOAD".into()
+                } else {
+                    "UPLOADING".into()
+                },
                 running: true,
                 ..Default::default()
             };
         }
 
         let opts = SendOptions {
+            transfer_id: resume_id,
             expiry_secs: self.expiry.secs(),
             encrypt: self.encrypt,
             concurrency: LANE_COUNT,
             max_rate_bps: self.rate_cap.bps(),
+            embed_presigned_download: self.presigned_link,
             ..Default::default()
         };
 
@@ -301,16 +371,27 @@ impl KordetApp {
                 Ok(res) => {
                     let mut st = shared.active.lock().unwrap();
                     st.running = false;
+                    st.paused = false;
                     st.completed = true;
                     st.share_link = Some(res.share_link);
+                    let msg = format!("Upload complete & BLAKE3 verified: {}", res.source_name);
+                    *shared.toast.lock().unwrap() = Some(msg.clone());
+                    send_os_notification("Kordet Upload Complete", &msg);
+                }
+                Err(kordet_core::KordetError::Paused) => {
+                    let mut st = shared.active.lock().unwrap();
+                    st.running = false;
+                    st.paused = true;
                     *shared.toast.lock().unwrap() =
-                        Some("Upload complete & BLAKE3 verified!".into());
+                        Some("Upload paused — checkpoint saved in SQLite WAL.".into());
                 }
                 Err(err) => {
                     let mut st = shared.active.lock().unwrap();
                     st.running = false;
                     st.error = Some(err.to_string());
-                    *shared.toast.lock().unwrap() = Some(format!("Upload stopped: {err}"));
+                    let msg = format!("Upload stopped: {err}");
+                    *shared.toast.lock().unwrap() = Some(msg.clone());
+                    send_os_notification("Kordet Transfer Stopped", &msg);
                 }
             }
             let _ = consumer.await;
@@ -327,23 +408,7 @@ impl KordetApp {
                 return;
             }
         };
-        let creds = SmartCredentialStore::default();
-        let storage = match self.config.resolve_storage_config(None, &creds) {
-            Ok(s) => s,
-            Err(err) => {
-                self.set_toast(format!("Setup required: {err}"));
-                cx.notify();
-                return;
-            }
-        };
-        let s3 = match S3Client::new(storage) {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_toast(format!("Storage error: {err}"));
-                cx.notify();
-                return;
-            }
-        };
+
         let store = match StateStore::open(&StateStore::default_path()) {
             Ok(st) => st,
             Err(err) => {
@@ -352,7 +417,31 @@ impl KordetApp {
                 return;
             }
         };
-        let engine = TransferEngine::new(s3, store);
+
+        let use_anonymous = link.has_presigned_download();
+        let engine_opt = if use_anonymous {
+            None
+        } else {
+            let creds = SmartCredentialStore::default();
+            let storage = match self.config.resolve_storage_config(None, &creds) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.set_toast(format!("Setup required for non-presigned links: {err}"));
+                    self.tab = NavTab::Setup;
+                    cx.notify();
+                    return;
+                }
+            };
+            match S3Client::new(storage) {
+                Ok(c) => Some(TransferEngine::new(c, store.clone())),
+                Err(err) => {
+                    self.set_toast(format!("Storage error: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
         let cancel = CancelToken::new();
         self.cancel_token = Some(cancel.clone());
         self.tab = NavTab::ActiveDeck;
@@ -361,8 +450,13 @@ impl KordetApp {
         {
             let mut st = shared.active.lock().unwrap();
             *st = ActiveTransferUi {
+                transfer_id: Some(link.transfer_id.clone()),
                 source_name: link.transfer_id.clone(),
-                direction_label: "DOWNLOADING".into(),
+                direction_label: if use_anonymous {
+                    "DOWNLOADING (PRESIGNED)".into()
+                } else {
+                    "DOWNLOADING".into()
+                },
                 running: true,
                 ..Default::default()
             };
@@ -380,26 +474,110 @@ impl KordetApp {
                     apply_transfer_event(&shared_ev, ev);
                 }
             });
-            match engine
-                .download_transfer(&link, &dest, opts, Some(ev_tx), cancel)
-                .await
-            {
+            let dl_res = if let Some(engine) = engine_opt {
+                engine
+                    .download_transfer(&link, &dest, opts, Some(ev_tx), cancel)
+                    .await
+            } else {
+                download_from_presigned_link(&link, &dest, &store, opts, Some(ev_tx), cancel).await
+            };
+            match dl_res {
                 Ok(res) => {
                     let mut st = shared.active.lock().unwrap();
                     st.running = false;
                     st.completed = true;
-                    *shared.toast.lock().unwrap() =
-                        Some(format!("Verified & saved to {}", res.output_path.display()));
+                    let msg = format!("Verified & saved to {}", res.output_path.display());
+                    *shared.toast.lock().unwrap() = Some(msg.clone());
+                    send_os_notification("Kordet Download Verified", &msg);
                 }
                 Err(err) => {
                     let mut st = shared.active.lock().unwrap();
                     st.running = false;
                     st.error = Some(err.to_string());
-                    *shared.toast.lock().unwrap() = Some(format!("Download failed: {err}"));
+                    let msg = format!("Download failed: {err}");
+                    *shared.toast.lock().unwrap() = Some(msg.clone());
+                    send_os_notification("Kordet Download Failed", &msg);
                 }
             }
             let _ = consumer.await;
         });
+        cx.notify();
+    }
+
+    fn save_setup_profile(&mut self, cx: &mut Context<Self>) {
+        let d = &self.setup_draft;
+        if d.endpoint.trim().is_empty()
+            || d.bucket.trim().is_empty()
+            || d.access_key_id.trim().is_empty()
+            || d.secret_access_key.trim().is_empty()
+        {
+            self.set_toast("Paste endpoint, bucket, access key ID, and secret key first.");
+            cx.notify();
+            return;
+        }
+        let check = StorageConfig {
+            endpoint: d.endpoint.trim().to_string(),
+            region: if d.region.trim().is_empty() {
+                "auto".into()
+            } else {
+                d.region.trim().to_string()
+            },
+            bucket: d.bucket.trim().to_string(),
+            access_key_id: d.access_key_id.trim().to_string(),
+            secret_access_key: d.secret_access_key.trim().to_string(),
+            force_path_style: true,
+            portal_base_url: None,
+        };
+        if let Err(err) = check.validate() {
+            self.set_toast(format!("Invalid endpoint: {err}"));
+            cx.notify();
+            return;
+        }
+        let provider = if check.endpoint.contains("r2.cloudflarestorage.com") {
+            ProviderKind::CloudflareR2
+        } else if check.endpoint.contains("backblazeb2.com") {
+            ProviderKind::BackblazeB2
+        } else if check.endpoint.contains("wasabisys.com") {
+            ProviderKind::Wasabi
+        } else if check.endpoint.contains("amazonaws.com") {
+            ProviderKind::AwsS3
+        } else {
+            ProviderKind::CustomS3
+        };
+        let profile = StorageProfile {
+            name: if d.profile_name.trim().is_empty() {
+                "default".into()
+            } else {
+                d.profile_name.trim().to_string()
+            },
+            provider,
+            endpoint: check.endpoint,
+            region: check.region,
+            bucket: check.bucket,
+            access_key_id: check.access_key_id,
+            force_path_style: true,
+            default_expiry_days: 7,
+            abort_incomplete_hours: 48,
+            portal_base_url: None,
+            account_id: None,
+        };
+        let creds = SmartCredentialStore::default();
+        if let Err(err) = self
+            .config
+            .add_profile(profile, &check.secret_access_key, &creds, true)
+        {
+            self.set_toast(format!("Failed storing secret: {err}"));
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.config.save(&KordetConfig::default_path()) {
+            self.set_toast(format!("Failed saving config: {err}"));
+            cx.notify();
+            return;
+        }
+        self.setup_draft.secret_access_key.clear();
+        self.set_toast("Storage profile saved securely to OS Keychain!");
+        self.tab = NavTab::Dropzone;
         cx.notify();
     }
 
@@ -439,6 +617,7 @@ impl KordetApp {
             (NavTab::ActiveDeck, "Braid View"),
             (NavTab::Receive, "Receive"),
             (NavTab::History, "History"),
+            (NavTab::Setup, "R2 Setup"),
             (NavTab::Themes, "Themes"),
         ];
         let bucket_label = self
@@ -466,20 +645,26 @@ impl KordetApp {
                         div()
                             .pb_4()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .gap_2p5()
+                            .child(img("icons/kordet.png").w(px(32.0)).h(px(32.0)).rounded_lg())
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child("Kordet"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.accent)
-                                    .child("BYO-R2 · 2 TB+ Engine"),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .child("Kordet"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.accent)
+                                            .child("BYO-R2 · 2 TB+"),
+                                    ),
                             ),
                     )
                     .children(items.into_iter().map(|(tab, label)| {
@@ -514,14 +699,20 @@ impl KordetApp {
             )
             .child(
                 div()
+                    .id("sidebar-bucket-card")
                     .p_3()
                     .rounded_lg()
+                    .cursor_pointer()
                     .bg(p.surface_elevated)
                     .border_1()
                     .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = NavTab::Setup;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .text_xs()
@@ -583,18 +774,24 @@ impl KordetApp {
                         this.drop_hovered = *hovering;
                         cx.notify();
                     }))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.drop_hovered = false;
+                        if let Some(first) = paths.paths().first() {
+                            this.start_upload(first.clone(), None, cx);
+                        }
+                    }))
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("2 TB+ Ready · Virtual Tar Streaming"),
+                            .child("Drag & Drop 2 TB+ Files or Folders Here"),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(p.text_muted)
-                            .child("Folders with 200,000+ small files stream on-the-fly with zero temp disk usage."),
+                            .child("Folders with 200,000+ small files stream on-the-fly as virtual .tar with zero temp disk usage."),
                     )
                     .child(
                         div()
@@ -613,7 +810,7 @@ impl KordetApp {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                            this.start_upload(path, cx);
+                                            this.start_upload(path, None, cx);
                                         }
                                     }))
                                     .child("Choose File"),
@@ -633,7 +830,7 @@ impl KordetApp {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                            this.start_upload(path, cx);
+                                            this.start_upload(path, None, cx);
                                         }
                                     }))
                                     .child("Choose Folder"),
@@ -650,31 +847,43 @@ impl KordetApp {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_6()
+                    .gap_5()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(div().text_xs().text_color(p.text_muted).child("EXPIRY"))
-                            .children([ExpiryChoice::H24, ExpiryChoice::D3, ExpiryChoice::D7].into_iter().map(|opt| {
-                                let selected = self.expiry == opt;
-                                div()
-                                    .id(opt.label())
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if selected { p.accent } else { p.surface_elevated })
-                                    .text_color(if selected { rgb(0x0E1014).into() } else { p.text_secondary })
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.expiry = opt;
-                                        cx.notify();
-                                    }))
-                                    .child(opt.label())
-                            })),
+                            .children(
+                                [ExpiryChoice::H24, ExpiryChoice::D3, ExpiryChoice::D7]
+                                    .into_iter()
+                                    .map(|opt| {
+                                        let selected = self.expiry == opt;
+                                        div()
+                                            .id(opt.label())
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if selected {
+                                                p.accent
+                                            } else {
+                                                p.surface_elevated
+                                            })
+                                            .text_color(if selected {
+                                                rgb(0x0E1014).into()
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.expiry = opt;
+                                                cx.notify();
+                                            }))
+                                            .child(opt.label())
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -689,8 +898,16 @@ impl KordetApp {
                                     .py_1()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if self.encrypt { p.success } else { p.surface_elevated })
-                                    .text_color(if self.encrypt { rgb(0x0E1014).into() } else { p.text_secondary })
+                                    .bg(if self.encrypt {
+                                        p.success
+                                    } else {
+                                        p.surface_elevated
+                                    })
+                                    .text_color(if self.encrypt {
+                                        rgb(0x0E1014).into()
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -705,29 +922,77 @@ impl KordetApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(p.text_muted).child("CAP"))
-                            .children([
-                                RateCapChoice::Unlimited,
-                                RateCapChoice::Mb50,
-                                RateCapChoice::Mb25,
-                                RateCapChoice::Mb10,
-                            ].into_iter().map(|cap| {
-                                let selected = self.rate_cap == cap;
+                            .child(div().text_xs().text_color(p.text_muted).child("RECIPIENT"))
+                            .child(
                                 div()
-                                    .id(cap.label())
+                                    .id("toggle-presigned")
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if selected { p.accent } else { p.surface_elevated })
-                                    .text_color(if selected { rgb(0x0E1014).into() } else { p.text_secondary })
+                                    .bg(if self.presigned_link {
+                                        p.accent
+                                    } else {
+                                        p.surface_elevated
+                                    })
+                                    .text_color(if self.presigned_link {
+                                        rgb(0x0E1014).into()
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.rate_cap = cap;
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.presigned_link = !this.presigned_link;
                                         cx.notify();
                                     }))
-                                    .child(cap.label())
-                            })),
+                                    .child(if self.presigned_link {
+                                        "Zero-Cred Link"
+                                    } else {
+                                        "Portal Only"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(p.text_muted).child("CAP"))
+                            .children(
+                                [
+                                    RateCapChoice::Unlimited,
+                                    RateCapChoice::Mb50,
+                                    RateCapChoice::Mb25,
+                                    RateCapChoice::Mb10,
+                                ]
+                                .into_iter()
+                                .map(|cap| {
+                                    let selected = self.rate_cap == cap;
+                                    div()
+                                        .id(cap.label())
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(if selected {
+                                            p.accent
+                                        } else {
+                                            p.surface_elevated
+                                        })
+                                        .text_color(if selected {
+                                            rgb(0x0E1014).into()
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rate_cap = cap;
+                                            cx.notify();
+                                        }))
+                                        .child(cap.label())
+                                }),
+                            ),
                     ),
             )
     }
@@ -765,9 +1030,11 @@ impl KordetApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(p.accent)
+                                    .text_color(if ui.paused { p.warning } else { p.accent })
                                     .font_weight(FontWeight::BOLD)
-                                    .child(if ui.direction_label.is_empty() {
+                                    .child(if ui.paused {
+                                        "PAUSED · CHECKPOINTED".to_string()
+                                    } else if ui.direction_label.is_empty() {
                                         "IDLE · NO ACTIVE STREAM".to_string()
                                     } else {
                                         ui.direction_label.clone()
@@ -811,6 +1078,28 @@ impl KordetApp {
                                         .child("Copy Share Link"),
                                 )
                             })
+                            .when(ui.paused, |d| {
+                                let resume_path = ui.source_path.clone();
+                                let resume_id = ui.transfer_id.clone();
+                                d.child(
+                                    div()
+                                        .id("resume-transfer")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(p.success)
+                                        .text_color(rgb(0x0E1014))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sp) = resume_path.clone() {
+                                                this.start_upload(sp, resume_id.clone(), cx);
+                                            }
+                                        }))
+                                        .child("Resume"),
+                                )
+                            })
                             .when(ui.running, |d| {
                                 d.child(
                                     div()
@@ -833,10 +1122,28 @@ impl KordetApp {
                                         }))
                                         .child("Pause"),
                                 )
+                                .child(
+                                    div()
+                                        .id("cancel-transfer")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(p.danger)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(tok) = &this.cancel_token {
+                                                tok.cancel();
+                                            }
+                                            this.set_toast("Cancelling transfer...");
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                )
                             }),
                     ),
             )
-            // Telemetry stat strip
             .child(
                 div()
                     .flex()
@@ -862,7 +1169,6 @@ impl KordetApp {
                     ))
                     .child(stat_card(p, "ETA", eta_label)),
             )
-            // The "Braid" 8-lane concurrent visualizer
             .child(
                 div()
                     .p_6()
@@ -880,6 +1186,8 @@ impl KordetApp {
                     )
                     .children(ui.lanes.iter().enumerate().map(|(idx, lane)| {
                         let color = p.lane_color(idx);
+                        let phase = ((self.pulse_tick as f32 * 0.45) + idx as f32 * 0.8).sin();
+                        let active_width = (0.58 + 0.34 * ((phase + 1.0) * 0.5)).clamp(0.2, 0.96);
                         let status = if lane.active {
                             format!("Streaming chunk #{}", lane.part_number)
                         } else if lane.verified {
@@ -909,7 +1217,7 @@ impl KordetApp {
                                         div()
                                             .h_full()
                                             .w(relative(if lane.active {
-                                                0.78
+                                                active_width
                                             } else if lane.verified {
                                                 1.0
                                             } else {
@@ -958,7 +1266,7 @@ impl KordetApp {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("SHARE LINK (HTTPS://...#K=... OR KORDET://...)"),
+                            .child("SHARE LINK (SUPPORTS ZERO-CRED PRESIGNED LINKS & KORDET://)"),
                     )
                     .child(
                         div()
@@ -1049,6 +1357,128 @@ impl KordetApp {
             )
     }
 
+    fn render_setup(&self, p: &ResolvedPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.setup_draft;
+        div()
+            .flex_1()
+            .p_8()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_primary)
+                    .child("60-Second R2 / S3 Setup"),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Option 1 — Automated Cloudflare R2 Wizard (CLI)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("Run `kordet init` to automatically create a bucket, apply CORS, and configure 7d expiry + 48h abort lifecycle rules."),
+                    )
+                    .child(
+                        div()
+                            .id("setup-copy-cf-url")
+                            .px_4()
+                            .py_2()
+                            .w(px(270.0))
+                            .rounded_lg()
+                            .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    CLOUDFLARE_TOKEN_SETUP_URL.to_string(),
+                                ));
+                                this.set_toast("Copied Cloudflare API Token URL!");
+                                cx.notify();
+                            }))
+                            .child("Copy Cloudflare Token Setup URL"),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Option 2 — Direct Profile Paste (R2, B2, S3, MinIO, Wasabi)"),
+                    )
+                    .child(setup_paste_row(p, "paste-endpoint", "S3 Endpoint", &d.endpoint, cx, |this, v| {
+                        this.setup_draft.endpoint = v;
+                    }))
+                    .child(setup_paste_row(p, "paste-bucket", "Bucket Name", &d.bucket, cx, |this, v| {
+                        this.setup_draft.bucket = v;
+                    }))
+                    .child(setup_paste_row(p, "paste-ak", "Access Key ID", &d.access_key_id, cx, |this, v| {
+                        this.setup_draft.access_key_id = v;
+                    }))
+                    .child(setup_paste_row(
+                        p,
+                        "paste-sk",
+                        "Secret Key",
+                        if d.secret_access_key.is_empty() {
+                            ""
+                        } else {
+                            "••••••••••••••••"
+                        },
+                        cx,
+                        |this, v| {
+                            this.setup_draft.secret_access_key = v;
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("save-setup-profile")
+                            .mt_2()
+                            .w(px(230.0))
+                            .px_4()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(p.accent)
+                            .text_color(rgb(0x0E1014))
+                            .font_weight(FontWeight::BOLD)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_setup_profile(cx);
+                            }))
+                            .child("Save Profile to OS Keychain"),
+                    ),
+            )
+    }
+
     fn render_history(&self, p: &ResolvedPalette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -1077,10 +1507,24 @@ impl KordetApp {
                 )
             })
             .children(self.history.iter().map(|rec| {
-                let dur = (rec.expires_at - rec.created_at).num_seconds().max(0) as u64;
+                let dur = rec
+                    .expires_at
+                    .duration_since(rec.created_at)
+                    .as_secs()
+                    .max(0) as u64;
                 let cost = estimate_r2_cost_usd(rec.total_ciphertext_bytes, dur);
-                let rem_secs = (rec.expires_at - Utc::now()).num_seconds().max(0) as u64;
+                let rem_secs = rec
+                    .expires_at
+                    .duration_since(Timestamp::now())
+                    .as_secs()
+                    .max(0) as u64;
                 let id_for_purge = rec.transfer_id.clone();
+                let id_for_resume = rec.transfer_id.clone();
+                let src_for_resume = PathBuf::from(&rec.source_path);
+                let can_resume = matches!(
+                    rec.status,
+                    TransferStatus::Paused | TransferStatus::Failed | TransferStatus::InProgress
+                ) && src_for_resume.exists();
                 let link_opt = rec.share_link.clone();
 
                 div()
@@ -1121,6 +1565,28 @@ impl KordetApp {
                         div()
                             .flex()
                             .gap_2()
+                            .when(can_resume, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("resume-{}", rec.transfer_id)))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(p.warning)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x0E1014))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_upload(
+                                                src_for_resume.clone(),
+                                                Some(id_for_resume.clone()),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Resume"),
+                                )
+                            })
                             .when_some(link_opt, |d, link| {
                                 d.child(
                                     div()
@@ -1174,7 +1640,7 @@ impl KordetApp {
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.text_primary)
-                    .child("Themes & Cloudflare R2 Setup"),
+                    .child("Themes"),
             )
             .child(
                 div()
@@ -1210,59 +1676,8 @@ impl KordetApp {
                                     .text_color(tp.text_primary)
                                     .child(theme.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(tp.accent),
-                            )
+                            .child(div().h(px(8.0)).rounded_full().bg(tp.accent))
                     })),
-            )
-            .child(
-                div()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("60-Second Cloudflare R2 Onboarding"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("Run `kordet init` in your terminal to automatically create a bucket, CORS rules, and 7-day auto-expiry lifecycle policy."),
-                    )
-                    .child(
-                        div()
-                            .id("copy-cf-url")
-                            .px_4()
-                            .py_2()
-                            .w(px(260.0))
-                            .rounded_lg()
-                            .bg(p.surface_elevated)
-                            .border_1()
-                            .border_color(p.border)
-                            .text_xs()
-                            .text_color(p.accent)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    CLOUDFLARE_TOKEN_SETUP_URL.to_string(),
-                                ));
-                                this.set_toast("Copied Cloudflare API Token setup URL!");
-                                cx.notify();
-                            }))
-                            .child("Copy Cloudflare Token Setup URL"),
-                    ),
             )
     }
 }
@@ -1275,6 +1690,7 @@ impl Render for KordetApp {
             NavTab::ActiveDeck => self.render_braid_deck(&p, cx).into_any_element(),
             NavTab::Receive => self.render_receive(&p, cx).into_any_element(),
             NavTab::History => self.render_history(&p, cx).into_any_element(),
+            NavTab::Setup => self.render_setup(&p, cx).into_any_element(),
             NavTab::Themes => self.render_themes(&p, cx).into_any_element(),
         };
 
@@ -1311,6 +1727,69 @@ impl Render for KordetApp {
                 )
             })
     }
+}
+
+fn setup_paste_row<F>(
+    p: &ResolvedPalette,
+    id: &'static str,
+    label: &'static str,
+    current_value: &str,
+    cx: &mut Context<KordetApp>,
+    setter: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut KordetApp, String) + 'static,
+{
+    let display = if current_value.is_empty() {
+        "(not set)".to_string()
+    } else {
+        current_value.to_string()
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .w(px(120.0))
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(p.surface_elevated)
+                .border_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text_primary)
+                .child(display),
+        )
+        .child(
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(p.surface_elevated)
+                .border_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.accent)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        setter(this, clip.trim().to_string());
+                        this.set_toast(format!("Pasted {label}."));
+                    }
+                    cx.notify();
+                }))
+                .child("Paste"),
+        )
 }
 
 fn stat_card(p: &ResolvedPalette, label: &'static str, value: String) -> impl IntoElement {
@@ -1351,6 +1830,7 @@ fn apply_transfer_event(shared: &SharedEngineState, ev: TransferEvent) {
             st.total_parts = total_parts;
             st.share_link = share_link;
             st.running = true;
+            st.paused = false;
         }
         TransferEvent::LaneState {
             lane,
@@ -1391,6 +1871,14 @@ fn apply_transfer_event(shared: &SharedEngineState, ev: TransferEvent) {
     }
 }
 
+fn send_os_notification(summary: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .summary(summary)
+        .body(body)
+        .appname("Kordet")
+        .show();
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1399,7 +1887,7 @@ fn main() {
         )
         .init();
 
-    gpui_kit::application().with_assets(AllAssets).run(|cx| {
+    gpui_kit::application().with_assets(KordetAssets).run(|cx| {
         gpui_kit::init(cx);
 
         let bounds = Bounds::centered(None, size(px(1160.0), px(760.0)), cx);

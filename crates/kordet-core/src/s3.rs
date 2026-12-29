@@ -264,6 +264,63 @@ impl S3Client {
         Ok(results)
     }
 
+    /// Maximum SigV4 presigned URL lifetime allowed by S3 and Cloudflare R2 (7 days).
+    pub const MAX_PRESIGN_GET_TTL_SECS: u64 = 7 * 86_400;
+
+    /// Generates a presigned `GET` URL so external recipients can download directly without
+    /// needing any bucket credentials. TTL is clamped to S3/R2's 7-day SigV4 limit.
+    pub fn presign_get_object(&self, key: &str, ttl: Duration) -> Result<String> {
+        let clamped_ttl = ttl.min(Duration::from_secs(Self::MAX_PRESIGN_GET_TTL_SECS));
+        let creds = Credentials::new(
+            &self.config.access_key_id,
+            &self.config.secret_access_key,
+            None,
+            None,
+            "kordet",
+        );
+        let identity = creds.into();
+        let region = if self.config.region.trim().is_empty() {
+            "auto"
+        } else {
+            self.config.region.trim()
+        };
+        let url = self.config.object_url(key)?;
+
+        let mut settings = SigningSettings::default();
+        settings.signature_location = SignatureLocation::QueryParams;
+        settings.expires_in = Some(clamped_ttl);
+
+        let signing_params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|e| KordetError::Signing(e.to_string()))?;
+
+        let req = SignableRequest::new(
+            "GET",
+            url.as_str(),
+            std::iter::empty(),
+            SignableBody::UnsignedPayload,
+        )
+        .map_err(|e| KordetError::Signing(e.to_string()))?;
+
+        let (instructions, _sig) = sign(req, &signing_params.into())
+            .map_err(|e| KordetError::Signing(e.to_string()))?
+            .into_parts();
+
+        let mut signed_url = url;
+        {
+            let mut pairs = signed_url.query_pairs_mut();
+            for (k, v) in instructions.params() {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(signed_url.to_string())
+    }
+
     /// Initiates a multipart upload enforcing `STANDARD` storage class.
     pub async fn create_multipart_upload(&self, key: &str, content_type: &str) -> Result<String> {
         let mut url = self.config.object_url(key)?;
@@ -505,6 +562,41 @@ impl S3Client {
         self.delete_object(&manifest_key).await?;
         Ok(())
     }
+}
+
+/// Fetches a manifest or small object directly from a presigned/public URL without credentials.
+pub async fn get_object_anonymous(http: &Client, url: &str) -> Result<Bytes> {
+    let resp = http.get(url).send().await?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let msg = resp.text().await.unwrap_or_default();
+        return Err(KordetError::StorageApi {
+            status,
+            message: msg,
+        });
+    }
+    Ok(resp.bytes().await?)
+}
+
+/// Fetches an inclusive byte range (`Range: bytes=start-end`) from a presigned/public URL
+/// without needing any bucket credentials.
+pub async fn get_object_range_anonymous(
+    http: &Client,
+    url: &str,
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Bytes> {
+    let range_val = format!("bytes={start}-{end_inclusive}");
+    let resp = http.get(url).header(RANGE, range_val).send().await?;
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        let msg = resp.text().await.unwrap_or_default();
+        return Err(KordetError::StorageApi {
+            status,
+            message: msg,
+        });
+    }
+    Ok(resp.bytes().await?)
 }
 
 /// Canonical object key for a transfer's JSON manifest.

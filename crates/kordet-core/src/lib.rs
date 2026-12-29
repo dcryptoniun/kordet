@@ -26,7 +26,7 @@ pub use crypto::{
 };
 pub use engine::{
     CancelToken, DownloadOptions, DownloadResult, SendOptions, TransferEngine, TransferEvent,
-    UploadResult,
+    UploadResult, download_from_presigned_link,
 };
 pub use error::{KordetError, Result};
 pub use link::{DEFAULT_PORTAL_BASE_URL, ShareLink};
@@ -36,7 +36,9 @@ pub use manifest::{
 };
 pub use s3::{
     DEFAULT_PRESIGN_BATCH_SIZE, DEFAULT_PRESIGN_TTL_SECS, PresignedPartUrl, S3Client,
-    StorageConfig, manifest_object_key, payload_object_key,
+    StorageConfig, get_object_anonymous, get_object_range_anonymous, manifest_object_key,
+    payload_object_key,
 };
 pub use state::{CompletedPartRow, StateStore, TransferDirection, TransferRecord, TransferStatus};
+pub use tar_stream::stream_virtual_tar_chunks_skip_parts;
 pub use throttle::{BandwidthLimiter, parse_rate_bytes_per_sec};

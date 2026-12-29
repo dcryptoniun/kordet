@@ -2,6 +2,10 @@
 //!
 //! Encryption keys are **always** placed in the URL `#fragment`, which browsers never transmit
 //! to HTTP servers or proxies.
+//!
+//! Optional `manifest_url` (`m=`) and `payload_url` (`p=`) query parameters carry short-lived
+//! presigned download URLs so external recipients can download directly at full line speed
+//! without needing any S3/R2 bucket credentials.
 
 use crate::crypto::EncryptionKey;
 use crate::error::{KordetError, Result};
@@ -21,9 +25,18 @@ pub struct ShareLink {
     /// Optional bucket/endpoint hint for direct receiver discovery (never contains credentials).
     pub bucket: Option<String>,
     pub endpoint: Option<String>,
+    /// Optional presigned GET URL for `manifest.json` (enables credential-free downloads).
+    pub manifest_url: Option<String>,
+    /// Optional presigned GET URL for the encrypted payload (supports HTTP `Range`).
+    pub payload_url: Option<String>,
 }
 
 impl ShareLink {
+    /// Returns true when the link includes direct presigned GET URLs for credential-free download.
+    pub fn has_presigned_download(&self) -> bool {
+        self.manifest_url.is_some() && self.payload_url.is_some()
+    }
+
     /// Formats as an HTTPS share link with the decryption key strictly in the `#fragment`.
     pub fn to_https_url(&self, portal_base: Option<&str>) -> String {
         let base = portal_base
@@ -45,6 +58,24 @@ impl ShareLink {
                 percent_encoding::utf8_percent_encode(endpoint, percent_encoding::NON_ALPHANUMERIC)
             ));
         }
+        if let Some(manifest_url) = &self.manifest_url {
+            query.push(format!(
+                "m={}",
+                percent_encoding::utf8_percent_encode(
+                    manifest_url,
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            ));
+        }
+        if let Some(payload_url) = &self.payload_url {
+            query.push(format!(
+                "p={}",
+                percent_encoding::utf8_percent_encode(
+                    payload_url,
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            ));
+        }
         if !query.is_empty() {
             url.push('?');
             url.push_str(&query.join("&"));
@@ -59,6 +90,29 @@ impl ShareLink {
     /// Formats as a native `kordet://` deep link for desktop app handoff.
     pub fn to_deep_link(&self) -> String {
         let mut url = format!("kordet://t/{}", self.transfer_id);
+        let mut query = Vec::new();
+        if let Some(manifest_url) = &self.manifest_url {
+            query.push(format!(
+                "m={}",
+                percent_encoding::utf8_percent_encode(
+                    manifest_url,
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            ));
+        }
+        if let Some(payload_url) = &self.payload_url {
+            query.push(format!(
+                "p={}",
+                percent_encoding::utf8_percent_encode(
+                    payload_url,
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            ));
+        }
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query.join("&"));
+        }
         if let Some(key) = &self.key {
             url.push_str("#k=");
             url.push_str(&key.to_base64url());
@@ -131,10 +185,14 @@ impl ShareLink {
 
         let mut bucket = None;
         let mut endpoint = None;
+        let mut manifest_url = None;
+        let mut payload_url = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "b" => bucket = Some(v.into_owned()),
                 "e" => endpoint = Some(v.into_owned()),
+                "m" => manifest_url = Some(v.into_owned()),
+                "p" => payload_url = Some(v.into_owned()),
                 _ => {}
             }
         }
@@ -145,6 +203,8 @@ impl ShareLink {
             portal_base,
             bucket,
             endpoint,
+            manifest_url,
+            payload_url,
         })
     }
 }
@@ -162,6 +222,8 @@ mod tests {
             portal_base: None,
             bucket: Some("kordet-transfers-ab12".into()),
             endpoint: None,
+            manifest_url: Some("https://r2.example/manifest.json?sig=1".into()),
+            payload_url: Some("https://r2.example/payload.bin?sig=2".into()),
         };
 
         let formatted = link.to_https_url(None);
@@ -178,6 +240,15 @@ mod tests {
         let parsed = ShareLink::parse(&formatted).unwrap();
         assert_eq!(parsed.transfer_id, link.transfer_id);
         assert_eq!(parsed.bucket.as_deref(), Some("kordet-transfers-ab12"));
+        assert!(parsed.has_presigned_download());
+        assert_eq!(
+            parsed.manifest_url.as_deref(),
+            Some("https://r2.example/manifest.json?sig=1")
+        );
+        assert_eq!(
+            parsed.payload_url.as_deref(),
+            Some("https://r2.example/payload.bin?sig=2")
+        );
         assert_eq!(parsed.key.unwrap().as_bytes(), key.as_bytes());
     }
 
@@ -190,6 +261,8 @@ mod tests {
             portal_base: None,
             bucket: None,
             endpoint: None,
+            manifest_url: None,
+            payload_url: None,
         };
         let deep = link.to_deep_link();
         assert!(deep.starts_with("kordet://t/abc_123-xyz#k="));

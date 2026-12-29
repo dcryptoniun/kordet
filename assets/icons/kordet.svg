@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191D26"/>
+      <stop offset="100%" stop-color="#0E1014"/>
+    </linearGradient>
+    <linearGradient id="copper" x1="36" y1="56" x2="220" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="copper2" x1="36" y1="200" x2="220" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="55%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)" stroke="#262B36" stroke-width="4"/>
+  <!-- Braided parallel transfer strands -->
+  <path d="M40 92 C88 92, 96 164, 144 164 C192 164, 196 128, 216 128" stroke="url(#copper)" stroke-width="18" stroke-linecap="round"/>
+  <path d="M40 164 C88 164, 96 92, 144 92 C192 92, 196 128, 216 128" stroke="url(#copper2)" stroke-width="18" stroke-linecap="round"/>
+  <path d="M40 128 C92 128, 118 128, 160 128 L212 128" stroke="#FDE68A" stroke-width="8" stroke-linecap="round" stroke-opacity="0.85"/>
+  <!-- Direction arrowhead -->
+  <path d="M192 104 L220 128 L192 152" stroke="#FCD34D" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

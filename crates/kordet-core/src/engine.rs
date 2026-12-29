@@ -7,20 +7,20 @@ use crate::error::{KordetError, Result};
 use crate::link::ShareLink;
 use crate::manifest::{MANIFEST_VERSION, PartRecord, TransferManifest, estimate_r2_cost_usd};
 use crate::s3::{
-    DEFAULT_PRESIGN_BATCH_SIZE, DEFAULT_PRESIGN_TTL_SECS, S3Client, manifest_object_key,
-    payload_object_key,
+    DEFAULT_PRESIGN_BATCH_SIZE, DEFAULT_PRESIGN_TTL_SECS, S3Client, get_object_anonymous,
+    get_object_range_anonymous, manifest_object_key, payload_object_key,
 };
 use crate::state::{
     CompletedPartRow, StateStore, TransferDirection, TransferRecord, TransferStatus,
 };
 use crate::tar_stream::{
     exact_virtual_tar_size, extract_tar_safe, scan_directory_deterministic,
-    stream_virtual_tar_chunks,
+    stream_virtual_tar_chunks_skip_parts,
 };
 use crate::throttle::BandwidthLimiter;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -43,6 +43,9 @@ pub struct SendOptions {
     pub presign_batch_size: usize,
     pub max_part_retries: u32,
     pub portal_base_url: Option<String>,
+    /// Embed presigned GET URLs (`?m=...&p=...`) in the share link so external recipients
+    /// can download anonymously without needing bucket credentials (max 7d TTL per SigV4).
+    pub embed_presigned_download: bool,
 }
 
 impl Default for SendOptions {
@@ -57,6 +60,7 @@ impl Default for SendOptions {
             presign_batch_size: DEFAULT_PRESIGN_BATCH_SIZE,
             max_part_retries: 4,
             portal_base_url: None,
+            embed_presigned_download: false,
         }
     }
 }
@@ -279,13 +283,23 @@ impl TransferEngine {
             }
         };
 
-        let link = ShareLink {
+        let mut link = ShareLink {
             transfer_id: transfer_id.clone(),
             key: key.clone(),
             portal_base: None,
             bucket: Some(self.s3.config().bucket.clone()),
             endpoint: Some(self.s3.config().endpoint.clone()),
+            manifest_url: None,
+            payload_url: None,
         };
+        if opts.embed_presigned_download {
+            let ttl = Duration::from_secs(opts.expiry_secs);
+            link.manifest_url = Some(
+                self.s3
+                    .presign_get_object(&manifest_object_key(&transfer_id), ttl)?,
+            );
+            link.payload_url = Some(self.s3.presign_get_object(&payload_key, ttl)?);
+        }
         let portal =
             opts.portal_base_url
                 .as_deref()
@@ -293,8 +307,10 @@ impl TransferEngine {
         let share_link = link.to_https_url(portal);
         let deep_link = link.to_deep_link();
 
-        let now = Utc::now();
-        let expires_at = now + ChronoDuration::seconds(opts.expiry_secs as i64);
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_secs(opts.expiry_secs as i64))
+            .unwrap_or(now);
 
         let record = TransferRecord {
             transfer_id: transfer_id.clone(),
@@ -652,19 +668,22 @@ impl TransferEngine {
         let cancel_producer = cancel.clone();
 
         let producer = tokio::task::spawn_blocking(move || {
-            stream_virtual_tar_chunks(&entries, chunk_size, |part_num, data| {
-                if cancel_producer.is_cancelled() {
-                    return Err(KordetError::Cancelled);
-                }
-                if cancel_producer.is_paused() {
-                    return Err(KordetError::Paused);
-                }
-                if done_clone.contains(&part_num) {
-                    return Ok(());
-                }
-                tx.blocking_send((part_num, data))
-                    .map_err(|_| KordetError::Cancelled)
-            })
+            let (total, _skipped) = stream_virtual_tar_chunks_skip_parts(
+                &entries,
+                chunk_size,
+                &done_clone,
+                |part_num, data| {
+                    if cancel_producer.is_cancelled() {
+                        return Err(KordetError::Cancelled);
+                    }
+                    if cancel_producer.is_paused() {
+                        return Err(KordetError::Paused);
+                    }
+                    tx.blocking_send((part_num, data))
+                        .map_err(|_| KordetError::Cancelled)
+                },
+            )?;
+            Ok::<u64, KordetError>(total)
         });
 
         let plan_map: HashMap<u32, PartPlan> =
@@ -759,7 +778,7 @@ impl TransferEngine {
         let staging_path = dest_dir.join(format!(".kordet-{}.part", manifest.transfer_id));
         let final_path = dest_dir.join(&manifest.source_name);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let dl_record_id = format!("dl-{}", manifest.transfer_id);
         self.state.upsert_transfer(&TransferRecord {
             transfer_id: dl_record_id.clone(),
@@ -937,7 +956,7 @@ impl TransferEngine {
                     etag: part.etag.clone(),
                     blake3_hash: part.blake3_hash.clone(),
                     wire_blake3_hash: part.wire_blake3_hash.clone(),
-                    completed_at: Utc::now(),
+                    completed_at: Timestamp::now(),
                 })?;
 
                 let done_b =
@@ -1216,7 +1235,7 @@ async fn upload_one_chunk(
         etag,
         blake3_hash: pt_hash,
         wire_blake3_hash: wire_hash,
-        completed_at: Utc::now(),
+        completed_at: Timestamp::now(),
     })?;
 
     let done_b = bytes_done.fetch_add(plan.plaintext_len, Ordering::SeqCst) + plan.plaintext_len;
@@ -1248,4 +1267,293 @@ async fn upload_one_chunk(
     }
 
     Ok(())
+}
+
+/// Downloads, decrypts, verifies (per-chunk `BLAKE3` + Merkle root), and safely extracts a
+/// transfer using **zero bucket credentials** via embedded presigned GET URLs (`?m=...&p=...#k=...`).
+pub async fn download_from_presigned_link(
+    link: &ShareLink,
+    dest_dir: &Path,
+    state: &StateStore,
+    opts: DownloadOptions,
+    events: Option<mpsc::UnboundedSender<TransferEvent>>,
+    cancel: CancelToken,
+) -> Result<DownloadResult> {
+    let manifest_url = link.manifest_url.as_deref().ok_or_else(|| {
+        KordetError::InvalidLink("share link missing presigned manifest URL (m=)".into())
+    })?;
+    let payload_url = link.payload_url.as_deref().ok_or_else(|| {
+        KordetError::InvalidLink("share link missing presigned payload URL (p=)".into())
+    })?;
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .pool_max_idle_per_host(32)
+        .build()?;
+
+    fs::create_dir_all(dest_dir)?;
+    let manifest_raw = get_object_anonymous(&http, manifest_url).await?;
+    let manifest: TransferManifest = serde_json::from_slice(&manifest_raw)?;
+
+    if manifest.encrypted && link.key.is_none() {
+        return Err(KordetError::Crypto(
+            "transfer is encrypted; share link must include #k=<key>".into(),
+        ));
+    }
+
+    let staging_path = dest_dir.join(format!(".kordet-{}.part", manifest.transfer_id));
+    let final_path = dest_dir.join(&manifest.source_name);
+    let now = Timestamp::now();
+    let dl_record_id = format!("dl-{}", manifest.transfer_id);
+
+    state.upsert_transfer(&TransferRecord {
+        transfer_id: dl_record_id.clone(),
+        direction: TransferDirection::Download,
+        source_path: dest_dir.display().to_string(),
+        source_name: manifest.source_name.clone(),
+        is_archive: manifest.is_archive,
+        bucket: link.bucket.clone().unwrap_or_else(|| "presigned".into()),
+        endpoint: link.endpoint.clone().unwrap_or_else(|| "presigned".into()),
+        payload_key: manifest.payload_key.clone(),
+        upload_id: None,
+        encrypted: manifest.encrypted,
+        key_b64: None,
+        share_link: Some(link.to_https_url(None)),
+        chunk_size: manifest.chunk_size,
+        total_plaintext_bytes: manifest.total_plaintext_bytes,
+        total_ciphertext_bytes: manifest.total_ciphertext_bytes,
+        total_parts: manifest.total_parts,
+        completed_parts: 0,
+        completed_bytes: 0,
+        merkle_root: Some(manifest.merkle_root.clone()),
+        status: TransferStatus::InProgress,
+        last_error: None,
+        created_at: now,
+        expires_at: manifest.expires_at,
+        updated_at: now,
+    })?;
+
+    if let Some(tx) = &events {
+        let _ = tx.send(TransferEvent::Started {
+            transfer_id: manifest.transfer_id.clone(),
+            direction: TransferDirection::Download,
+            source_name: manifest.source_name.clone(),
+            total_bytes: manifest.total_plaintext_bytes,
+            total_parts: manifest.total_parts,
+            share_link: None,
+        });
+    }
+
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&staging_path)?;
+        file.set_len(manifest.total_plaintext_bytes)?;
+    }
+
+    let prev_done = state.get_completed_parts(&dl_record_id)?;
+    let done_set: HashSet<u32> = prev_done.iter().map(|r| r.part_number).collect();
+    let already_bytes: u64 = prev_done.iter().map(|r| r.plaintext_len).sum();
+    let bytes_done = Arc::new(AtomicU64::new(already_bytes));
+    let parts_done = Arc::new(AtomicU64::new(done_set.len() as u64));
+    let started_at = Instant::now();
+    let concurrency = opts.concurrency.max(1);
+    let limiter = BandwidthLimiter::new(opts.max_rate_bps);
+    let lane_counter = Arc::new(AtomicU64::new(0));
+
+    let pending: Vec<PartRecord> = manifest
+        .parts
+        .iter()
+        .filter(|p| !done_set.contains(&p.part_number))
+        .cloned()
+        .collect();
+
+    let futs = pending.into_iter().map(|part| {
+        let http = http.clone();
+        let state = state.clone();
+        let dl_id = dl_record_id.clone();
+        let tid = manifest.transfer_id.clone();
+        let payload_url = payload_url.to_string();
+        let key_opt = link.key.clone();
+        let staging = staging_path.clone();
+        let limiter = limiter.clone();
+        let bytes_done = bytes_done.clone();
+        let parts_done = parts_done.clone();
+        let events = events.clone();
+        let cancel = cancel.clone();
+        let lane_counter = lane_counter.clone();
+        let total_bytes = manifest.total_plaintext_bytes;
+        let total_parts = manifest.total_parts;
+        let max_retries = opts.max_part_retries;
+
+        async move {
+            let lane = (lane_counter.fetch_add(1, Ordering::Relaxed) as usize) % concurrency;
+            let start = part.ciphertext_offset;
+            let end = part.ciphertext_offset + part.ciphertext_len.saturating_sub(1);
+            let mut attempt = 0u32;
+
+            let plaintext = loop {
+                cancel.check()?;
+                attempt += 1;
+                let res: Result<Vec<u8>> = async {
+                    let wire = if part.ciphertext_len == 0 {
+                        Bytes::new()
+                    } else {
+                        get_object_range_anonymous(&http, &payload_url, start, end).await?
+                    };
+                    limiter.acquire(wire.len() as u64).await;
+                    let wire_hash = blake3_hex(&wire);
+                    if wire_hash != part.wire_blake3_hash {
+                        return Err(KordetError::IntegrityMismatch {
+                            part_number: part.part_number,
+                            expected: part.wire_blake3_hash.clone(),
+                            actual: wire_hash,
+                        });
+                    }
+                    let pt = if let Some(key) = key_opt.as_ref() {
+                        decrypt_chunk(key, &tid, part.part_number, part.plaintext_len, &wire)?
+                    } else {
+                        wire.to_vec()
+                    };
+                    let pt_hash = blake3_hex(&pt);
+                    if pt_hash != part.blake3_hash {
+                        return Err(KordetError::IntegrityMismatch {
+                            part_number: part.part_number,
+                            expected: part.blake3_hash.clone(),
+                            actual: pt_hash,
+                        });
+                    }
+                    Ok(pt)
+                }
+                .await;
+
+                match res {
+                    Ok(pt) => break pt,
+                    Err(err) if attempt <= max_retries => {
+                        if let Some(tx) = &events {
+                            let _ = tx.send(TransferEvent::PartRetrying {
+                                part_number: part.part_number,
+                                attempt,
+                                reason: err.to_string(),
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+
+            let offset = part.plaintext_offset;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut f = OpenOptions::new().write(true).open(&staging)?;
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(&plaintext)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| KordetError::Io(std::io::Error::other(e.to_string())))??;
+
+            state.record_part_completed(&CompletedPartRow {
+                transfer_id: dl_id,
+                part_number: part.part_number,
+                plaintext_offset: part.plaintext_offset,
+                plaintext_len: part.plaintext_len,
+                ciphertext_offset: part.ciphertext_offset,
+                ciphertext_len: part.ciphertext_len,
+                etag: part.etag.clone(),
+                blake3_hash: part.blake3_hash.clone(),
+                wire_blake3_hash: part.wire_blake3_hash.clone(),
+                completed_at: Timestamp::now(),
+            })?;
+
+            let done_b =
+                bytes_done.fetch_add(part.plaintext_len, Ordering::SeqCst) + part.plaintext_len;
+            let done_p = (parts_done.fetch_add(1, Ordering::SeqCst) + 1) as u32;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed = done_b as f64 / elapsed;
+            let eta = if speed > 1.0 && total_bytes > done_b {
+                Some(((total_bytes - done_b) as f64 / speed).round() as u64)
+            } else {
+                Some(0)
+            };
+
+            if let Some(tx) = &events {
+                let _ = tx.send(TransferEvent::LaneState {
+                    lane,
+                    part_number: part.part_number,
+                    active: false,
+                    verified: true,
+                });
+                let _ = tx.send(TransferEvent::PartCompleted {
+                    part_number: part.part_number,
+                    bytes_done: done_b,
+                    total_bytes,
+                    parts_done: done_p,
+                    total_parts,
+                    speed_bps: speed,
+                    eta_secs: eta,
+                });
+            }
+            Ok::<(), KordetError>(())
+        }
+    });
+
+    let results: Vec<Result<()>> = stream::iter(futs)
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+    for r in results {
+        r?;
+    }
+
+    let verified_rows = state.get_completed_parts(&dl_record_id)?;
+    let hashes: Vec<String> = verified_rows
+        .iter()
+        .map(|r| r.blake3_hash.clone())
+        .collect();
+    let actual_root = compute_merkle_root(&hashes)?;
+    if actual_root != manifest.merkle_root {
+        return Err(KordetError::MerkleRootMismatch {
+            expected: manifest.merkle_root,
+            actual: actual_root,
+        });
+    }
+
+    let (output_path, extracted_files) = if manifest.is_archive {
+        let target_dir = final_path.clone();
+        let sp = staging_path.clone();
+        let count = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let file = File::open(&sp)?;
+            extract_tar_safe(file, &target_dir)
+        })
+        .await
+        .map_err(|e| KordetError::Io(std::io::Error::other(e.to_string())))??;
+        let _ = fs::remove_file(&staging_path);
+        (final_path, Some(count))
+    } else {
+        fs::rename(&staging_path, &final_path)?;
+        (final_path, None)
+    };
+
+    state.update_status(&dl_record_id, TransferStatus::Completed, None)?;
+    if let Some(tx) = &events {
+        let _ = tx.send(TransferEvent::Completed {
+            transfer_id: manifest.transfer_id.clone(),
+            total_bytes: manifest.total_plaintext_bytes,
+            elapsed_secs: started_at.elapsed().as_secs_f64(),
+        });
+    }
+
+    Ok(DownloadResult {
+        transfer_id: manifest.transfer_id,
+        source_name: manifest.source_name,
+        output_path,
+        total_plaintext_bytes: manifest.total_plaintext_bytes,
+        total_parts: manifest.total_parts,
+        merkle_root: actual_root,
+        extracted_files,
+    })
 }

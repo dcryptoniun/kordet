@@ -206,6 +206,180 @@ where
     Ok(writer.total_written)
 }
 
+/// Streams a deterministic uncompressed `.tar` archive into fixed-size chunk buffers while
+/// **skipping disk reads** for any file whose entire byte range falls inside `skip_parts`.
+///
+/// For a 2 TB folder resuming at chunk #7,500, files belonging to chunks `1..=7499` are skipped
+/// using header/size math alone—zero redundant disk I/O.
+pub fn stream_virtual_tar_chunks_skip_parts<F>(
+    entries: &[ArchiveEntry],
+    chunk_size: usize,
+    skip_parts: &std::collections::HashSet<u32>,
+    mut on_chunk: F,
+) -> Result<(u64, u64)>
+where
+    F: FnMut(u32, Vec<u8>) -> Result<()>,
+{
+    if skip_parts.is_empty() {
+        let total = stream_virtual_tar_chunks(entries, chunk_size, on_chunk)?;
+        return Ok((total, 0));
+    }
+
+    let chunk_u64 = chunk_size as u64;
+    let mut cursor = 0u64;
+    let mut skipped_files = 0u64;
+    let mut cur_buf: Vec<u8> = Vec::with_capacity(chunk_size);
+    let mut cur_part: Option<u32> = None;
+
+    let mut feed_bytes = |mut data: &[u8], start_offset: u64| -> Result<()> {
+        let mut pos = start_offset;
+        while !data.is_empty() {
+            let part_num = (pos / chunk_u64) as u32 + 1;
+            let offset_in_part = (pos % chunk_u64) as usize;
+            let take = (chunk_size - offset_in_part).min(data.len());
+            if !skip_parts.contains(&part_num) {
+                if cur_part != Some(part_num) {
+                    if let Some(prev) = cur_part.take()
+                        && !cur_buf.is_empty()
+                    {
+                        let finished =
+                            std::mem::replace(&mut cur_buf, Vec::with_capacity(chunk_size));
+                        on_chunk(prev, finished)?;
+                    }
+                    cur_part = Some(part_num);
+                }
+                cur_buf.extend_from_slice(&data[..take]);
+                if cur_buf.len() == chunk_size {
+                    let finished = std::mem::replace(&mut cur_buf, Vec::with_capacity(chunk_size));
+                    cur_part = None;
+                    on_chunk(part_num, finished)?;
+                }
+            }
+            pos += take as u64;
+            data = &data[take..];
+        }
+        Ok(())
+    };
+
+    let build_header_bytes = |entry: &ArchiveEntry| -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(1024);
+        {
+            let mut b = Builder::new(&mut out);
+            b.mode(tar::HeaderMode::Deterministic);
+            let path = if entry.is_dir {
+                format!("{}/", entry.rel_path.trim_end_matches('/'))
+            } else {
+                entry.rel_path.clone()
+            };
+            // Write header with empty body to capture exact header bytes (including GNU longname).
+            let mut hdr_only = Header::new_gnu();
+            hdr_only.set_entry_type(if entry.is_dir {
+                EntryType::Directory
+            } else {
+                EntryType::Regular
+            });
+            hdr_only.set_size(0);
+            hdr_only.set_mode(if entry.is_dir { 0o755 } else { 0o644 });
+            hdr_only.set_mtime(0);
+            hdr_only.set_cksum();
+            b.append_data(&mut hdr_only, &path, io::empty())?;
+            let _ = b.into_inner()?;
+        }
+        // Strip the 1024-byte EOF trailer appended by `into_inner()`.
+        out.truncate(out.len().saturating_sub(1024));
+        // Rewrite the actual entry size and recompute the checksum in the final 512-byte header.
+        if !entry.is_dir && out.len() >= 512 {
+            let hdr_start = out.len() - 512;
+            let mut hdr = Header::new_gnu();
+            hdr.as_mut_bytes()
+                .copy_from_slice(&out[hdr_start..hdr_start + 512]);
+            hdr.set_size(entry.size);
+            hdr.set_cksum();
+            out[hdr_start..hdr_start + 512].copy_from_slice(hdr.as_bytes());
+        }
+        Ok(out)
+    };
+
+    for entry in entries {
+        let hdr_bytes = build_header_bytes(entry)?;
+        let data_len = if entry.is_dir { 0 } else { entry.size };
+        let padded_data_len = if data_len == 0 {
+            0
+        } else {
+            data_len.div_ceil(512) * 512
+        };
+        let entry_start = cursor;
+        let entry_end = entry_start + hdr_bytes.len() as u64 + padded_data_len;
+
+        // Check if EVERY part touched by this entire entry is already completed.
+        let first_part = (entry_start / chunk_u64) as u32 + 1;
+        let last_part = (entry_end.saturating_sub(1) / chunk_u64) as u32 + 1;
+        if (first_part..=last_part).all(|p| skip_parts.contains(&p)) {
+            cursor = entry_end;
+            if !entry.is_dir {
+                skipped_files += 1;
+            }
+            continue;
+        }
+
+        feed_bytes(&hdr_bytes, cursor)?;
+        cursor += hdr_bytes.len() as u64;
+
+        if !entry.is_dir && data_len > 0 {
+            let file_start = cursor;
+            let file_end = file_start + padded_data_len;
+            let f_first = (file_start / chunk_u64) as u32 + 1;
+            let f_last = (file_end.saturating_sub(1) / chunk_u64) as u32 + 1;
+            if (f_first..=f_last).all(|p| skip_parts.contains(&p)) {
+                cursor = file_end;
+                skipped_files += 1;
+                continue;
+            }
+
+            let mut file = File::open(&entry.abs_path)?;
+            let mut io_buf = vec![0u8; 64 * 1024];
+            let mut file_pos = 0u64;
+            while file_pos < data_len {
+                let abs_pos = cursor;
+                let part_num = (abs_pos / chunk_u64) as u32 + 1;
+                let left_in_part = chunk_u64 - (abs_pos % chunk_u64);
+                let to_read = (data_len - file_pos)
+                    .min(left_in_part)
+                    .min(io_buf.len() as u64) as usize;
+                if skip_parts.contains(&part_num) {
+                    // Seek directly past completed bytes without reading them!
+                    use std::io::{Seek, SeekFrom};
+                    file.seek(SeekFrom::Current(to_read as i64))?;
+                } else {
+                    file.read_exact(&mut io_buf[..to_read])?;
+                    feed_bytes(&io_buf[..to_read], abs_pos)?;
+                }
+                cursor += to_read as u64;
+                file_pos += to_read as u64;
+            }
+            let pad_len = (padded_data_len - data_len) as usize;
+            if pad_len > 0 {
+                let zeros = vec![0u8; pad_len];
+                feed_bytes(&zeros, cursor)?;
+                cursor += pad_len as u64;
+            }
+        }
+    }
+
+    // Two 512-byte EOF zero blocks.
+    let eof = [0u8; 1024];
+    feed_bytes(&eof, cursor)?;
+    cursor += 1024;
+
+    if let Some(last_part) = cur_part.take()
+        && !cur_buf.is_empty()
+    {
+        on_chunk(last_part, cur_buf)?;
+    }
+
+    Ok((cursor, skipped_files))
+}
+
 /// Computes the exact byte length of the virtual tar stream without buffering the payload.
 ///
 /// Faster and strictly exact even for paths containing long names (>100 bytes).
@@ -431,5 +605,50 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         let res = extract_tar_safe(Cursor::new(tar_bytes), dst.path());
         assert!(matches!(res, Err(KordetError::UnsafeArchivePath(_))));
+    }
+
+    #[test]
+    fn test_virtual_tar_skip_parts_matches_full_stream_and_skips_files() {
+        let src = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("a.bin"), vec![1u8; 6000]).unwrap();
+        fs::write(src.path().join("b.bin"), vec![2u8; 6000]).unwrap();
+        fs::write(src.path().join("c.bin"), vec![3u8; 6000]).unwrap();
+
+        let entries = scan_directory_deterministic(src.path()).unwrap();
+        let chunk_size = 2048usize;
+
+        let mut full_parts = std::collections::BTreeMap::new();
+        let full_len = stream_virtual_tar_chunks(&entries, chunk_size, |num, data| {
+            full_parts.insert(num, data);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut skip = std::collections::HashSet::new();
+        for p in 1..=5u32 {
+            skip.insert(p);
+        }
+        let mut resumed_parts = std::collections::BTreeMap::new();
+        let (resumed_len, skipped_files) =
+            stream_virtual_tar_chunks_skip_parts(&entries, chunk_size, &skip, |num, data| {
+                resumed_parts.insert(num, data);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(resumed_len, full_len);
+        assert!(skipped_files >= 1);
+        for p in 1..=5u32 {
+            assert!(!resumed_parts.contains_key(&p));
+        }
+        for (p, expected) in full_parts {
+            if p > 5 {
+                assert_eq!(
+                    resumed_parts.get(&p),
+                    Some(&expected),
+                    "mismatch at part {p}"
+                );
+            }
+        }
     }
 }

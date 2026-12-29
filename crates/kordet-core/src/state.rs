@@ -1,8 +1,8 @@
 //! Crash-safe SQLite WAL state database (`~/.kordet/state.db`) for resumable transfers.
 
 use crate::error::Result;
-use chrono::{DateTime, Utc};
 use directories::BaseDirs;
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -93,9 +93,9 @@ pub struct TransferRecord {
     pub merkle_root: Option<String>,
     pub status: TransferStatus,
     pub last_error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Persisted checkpoint for one completed part (`part_number`, `ETag`, `blake3_hash`).
@@ -110,7 +110,7 @@ pub struct CompletedPartRow {
     pub etag: String,
     pub blake3_hash: String,
     pub wire_blake3_hash: String,
-    pub completed_at: DateTime<Utc>,
+    pub completed_at: Timestamp,
 }
 
 /// Thread-safe handle to Kordet's local SQLite WAL checkpoint store.
@@ -260,9 +260,9 @@ impl StateStore {
                 record.merkle_root,
                 record.status.as_str(),
                 record.last_error,
-                record.created_at.to_rfc3339(),
-                record.expires_at.to_rfc3339(),
-                record.updated_at.to_rfc3339(),
+                record.created_at.to_string(),
+                record.expires_at.to_string(),
+                record.updated_at.to_string(),
             ],
         )?;
         Ok(())
@@ -294,12 +294,12 @@ impl StateStore {
                 part.etag,
                 part.blake3_hash,
                 part.wire_blake3_hash,
-                part.completed_at.to_rfc3339(),
+                part.completed_at.to_string(),
             ],
         )?;
         conn.execute(
             "UPDATE transfers SET updated_at = ?2 WHERE transfer_id = ?1",
-            params![part.transfer_id, Utc::now().to_rfc3339()],
+            params![part.transfer_id, Timestamp::now().to_string()],
         )?;
         Ok(())
     }
@@ -318,7 +318,7 @@ impl StateStore {
                 transfer_id,
                 status.as_str(),
                 last_error,
-                Utc::now().to_rfc3339()
+                Timestamp::now().to_string()
             ],
         )?;
         Ok(())
@@ -334,7 +334,7 @@ impl StateStore {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
             "UPDATE transfers SET status = 'completed', merkle_root = ?2, share_link = ?3, last_error = NULL, updated_at = ?4 WHERE transfer_id = ?1",
-            params![transfer_id, merkle_root, share_link, Utc::now().to_rfc3339()],
+            params![transfer_id, merkle_root, share_link, Timestamp::now().to_string()],
         )?;
         Ok(())
     }
@@ -365,9 +365,7 @@ impl StateStore {
                     etag: row.get(6)?,
                     blake3_hash: row.get(7)?,
                     wire_blake3_hash: row.get(8)?,
-                    completed_at: DateTime::parse_from_rfc3339(&ts)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
+                    completed_at: parse_rfc3339(&ts),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -433,10 +431,8 @@ impl StateStore {
     }
 }
 
-fn parse_rfc3339(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+fn parse_rfc3339(s: &str) -> Timestamp {
+    s.parse::<Timestamp>().unwrap_or_else(|_| Timestamp::now())
 }
 
 fn row_to_transfer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferRecord> {
@@ -476,12 +472,12 @@ fn row_to_transfer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferRecord> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
 
     #[test]
     fn test_state_store_checkpoint_and_resume_query() {
         let store = StateStore::open_in_memory().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tx = TransferRecord {
             transfer_id: "tx-001".into(),
             direction: TransferDirection::Upload,
@@ -505,7 +501,7 @@ mod tests {
             status: TransferStatus::InProgress,
             last_error: None,
             created_at: now,
-            expires_at: now + Duration::days(7),
+            expires_at: now.checked_add(SignedDuration::from_hours(7 * 24)).unwrap(),
             updated_at: now,
         };
         store.upsert_transfer(&tx).unwrap();

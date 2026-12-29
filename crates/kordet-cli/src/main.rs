@@ -1,9 +1,9 @@
 //! Kordet CLI (`kordet`) — effortless, resumable, zero-knowledge 2 TB+ transfers.
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
+use jiff::Timestamp;
 use kordet_core::{
     CancelToken, DownloadOptions, SendOptions, ShareLink, StateStore, TransferEngine,
     TransferEvent, TransferStatus, estimate_r2_cost_usd, format_bytes, format_duration,
@@ -122,6 +122,10 @@ enum Commands {
         /// Override portal base URL for the generated share link.
         #[arg(long)]
         portal_url: Option<String>,
+
+        /// Embed presigned GET URLs so recipients can download without bucket credentials (max 7d TTL).
+        #[arg(long)]
+        presigned_link: bool,
 
         /// Suppress terminal progress bar.
         #[arg(long)]
@@ -255,6 +259,7 @@ async fn main() -> Result<()> {
             concurrency,
             chunk_size,
             portal_url,
+            presigned_link,
             no_progress,
         } => {
             let engine = build_engine(&cfg_path, &creds, cli.profile.as_deref())?;
@@ -280,6 +285,7 @@ async fn main() -> Result<()> {
                         max_rate_bps,
                         chunk_size_override: chunk_size,
                         portal_base_url: portal_url,
+                        embed_presigned_download: presigned_link,
                         ..Default::default()
                     },
                     Some(ev_tx),
@@ -343,7 +349,6 @@ async fn main() -> Result<()> {
             no_progress,
         } => {
             let parsed_link = ShareLink::parse(&link)?;
-            let engine = build_engine(&cfg_path, &creds, cli.profile.as_deref())?;
             let max_rate_bps = match max_rate.as_deref() {
                 Some(r) => parse_rate_bytes_per_sec(r)?,
                 None => None,
@@ -353,19 +358,35 @@ async fn main() -> Result<()> {
             let show_bar = !no_progress && !cli.json;
             let bar_task = tokio::spawn(drive_progress_bar(ev_rx, show_bar));
 
-            let res = engine
-                .download_transfer(
+            let dl_opts = DownloadOptions {
+                concurrency,
+                max_rate_bps,
+                ..Default::default()
+            };
+
+            let res = if parsed_link.has_presigned_download() {
+                let state = StateStore::open(&StateStore::default_path())?;
+                kordet_core::download_from_presigned_link(
                     &parsed_link,
                     &output,
-                    DownloadOptions {
-                        concurrency,
-                        max_rate_bps,
-                        ..Default::default()
-                    },
+                    &state,
+                    dl_opts,
                     Some(ev_tx),
                     CancelToken::new(),
                 )
-                .await;
+                .await
+            } else {
+                let engine = build_engine(&cfg_path, &creds, cli.profile.as_deref())?;
+                engine
+                    .download_transfer(
+                        &parsed_link,
+                        &output,
+                        dl_opts,
+                        Some(ev_tx),
+                        CancelToken::new(),
+                    )
+                    .await
+            };
             let _ = bar_task.await;
             let dl = res?;
 
@@ -412,7 +433,11 @@ async fn main() -> Result<()> {
                 Some(r) => parse_rate_bytes_per_sec(r)?,
                 None => None,
             };
-            let remaining_secs = (rec.expires_at - Utc::now()).num_seconds().max(3600) as u64;
+            let remaining_secs = rec
+                .expires_at
+                .duration_since(Timestamp::now())
+                .as_secs()
+                .max(3600) as u64;
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             let bar_task = tokio::spawn(drive_progress_bar(ev_rx, !no_progress && !cli.json));
             let up = engine
@@ -502,7 +527,8 @@ async fn main() -> Result<()> {
                     "ID", "DIR", "STATUS", "SIZE", "EST. COST"
                 );
                 for t in items {
-                    let dur_secs = (t.expires_at - t.created_at).num_seconds().max(0) as u64;
+                    let dur_secs =
+                        t.expires_at.duration_since(t.created_at).as_secs().max(0) as u64;
                     let cost = estimate_r2_cost_usd(t.total_ciphertext_bytes, dur_secs);
                     println!(
                         "{:<38} {:<10} {:<12} {:<12} ${:<9.4} {}",

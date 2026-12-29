@@ -13,11 +13,12 @@ name = "kordet-gui"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 gpui-kit.workspace = true
 kordet-core.workspace = true
 kordet-r2-setup.workspace = true
 kordet-theme.workspace = true
+notify-rust.workspace = true
 rfd.workspace = true
 tokio.workspace = true
 tracing.workspace = true
