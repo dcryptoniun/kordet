@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/kordet-core",
+    "crates/kordet-r2-setup",
+    "crates/kordet-theme",
 ]
 
 [workspace.package]
