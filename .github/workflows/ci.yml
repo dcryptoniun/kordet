@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path ee/Cargo.toml --all --check
+        if: hashFiles('ee/Cargo.toml') != ''
+
+  oss-boundary:
+    name: OSS / EE Boundary Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure OSS crates have zero references to ee/
+        run: |
+          if grep -rnE 'kordet-ee|kordet_ee|\.\./ee/|"/ee/' crates/ Cargo.toml; then
+            echo "::error::OSS workspace must have zero references to /ee/."
+            exit 1
+          fi
+          echo "OSS / EE boundary clean."
+
+  check-and-test:
+    name: Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libdbus-1-dev libasound2-dev pkg-config
+      - name: Clippy (Community OSS workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (Community OSS workspace)
+        run: cargo test --workspace
+      - name: Clippy & Test (Enterprise /ee/ workspace)
+        if: hashFiles('ee/Cargo.toml') != ''
+        run: |
+          cargo clippy --manifest-path ee/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path ee/Cargo.toml
+
+  deny:
+    name: License & Advisory Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans sources

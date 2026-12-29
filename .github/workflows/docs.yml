@@ -1,0 +1,27 @@
+name: Docs Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "CLA.md"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "CLA.md"
+
+jobs:
+  verify-docs:
+    name: Verify Documentation Structure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify required docs exist
+        run: |
+          for file in README.md LICENSE CLA.md docs/user-guide.md docs/security-whitepaper.md docs/self-hosting.md docs/contributing-and-licensing.md docs/enterprise.md; do
+            test -f "$file" || { echo "::error::Missing $file"; exit 1; }
+          done
+          echo "All documentation files present."

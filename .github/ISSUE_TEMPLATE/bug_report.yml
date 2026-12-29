@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in Kordet CLI, Desktop GUI, Core Engine, or R2 Setup
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting a bug! Please include as much detail as possible (never paste API tokens or encryption keys).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - kordet-core (Transfer Engine / Crypto / SQLite)
+        - kordet-r2-setup (Cloudflare R2 / S3 Wizard)
+        - kordet-cli (`kordet` binary)
+        - kordet-gui (GPUI Desktop App)
+        - kordet-theme (Themes)
+        - kordet-portal (Self-hosted Receiver)
+        - ee (Enterprise Self-Hosted)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `kordet send ./folder --expire 7d`
+        2. Interrupt network connection
+        3. Run `kordet resume <id>`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Kordet version, storage provider (R2 / B2 / S3 / MinIO)
+      placeholder: "Linux x86_64, Kordet 0.1.0, Cloudflare R2"
+    validations:
+      required: true

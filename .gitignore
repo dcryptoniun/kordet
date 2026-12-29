@@ -1,0 +1,35 @@
+# Rust / Cargo build outputs
+/target
+/ee/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Local Kordet runtime state & secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+kordet-config.toml
+*.lic
+*.key
+*.pem
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Packaging & release artifacts
+/dist/
+/out/
+*.dmg
+*.msi
+*.AppImage
+*.deb
+*.tar.gz
+*.zip

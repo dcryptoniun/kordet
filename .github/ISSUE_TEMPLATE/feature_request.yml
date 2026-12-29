@@ -1,0 +1,29 @@
+name: Feature Request
+description: Propose a new feature or enhancement for Kordet
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Target Tier
+      options:
+        - Community Edition (AGPLv3)
+        - Enterprise Self-Hosted (/ee/)
+        - Documentation / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you'd like it to work in the CLI, GUI, or API.
+    validations:
+      required: true
