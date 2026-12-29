@@ -19,9 +19,9 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 # Internal workspace crates
-kordet-core = { path = "crates/kordet-core" }
-kordet-r2-setup = { path = "crates/kordet-r2-setup" }
-kordet-theme = { path = "crates/kordet-theme" }
+kordet-core = { version = "0.1.0", path = "crates/kordet-core" }
+kordet-r2-setup = { version = "0.1.0", path = "crates/kordet-r2-setup" }
+kordet-theme = { version = "0.1.0", path = "crates/kordet-theme" }
 
 # Async runtime & networking
 tokio = { version = "1.55.1", features = ["full"] }

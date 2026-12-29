@@ -17,7 +17,7 @@ All pull requests require accepting [CLA.md](../CLA.md) via **CLA Assistant**. T
 **Never add a third-party GPL, AGPL, or LGPL crate.** The CLA only covers your code and contributors' code—linking a third-party copyleft crate breaks dual/commercial licensing rights.
 
 Allowed licenses enforced in [`deny.toml`](../deny.toml):
-`MIT`, `MIT-0`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `BSL-1.0`, `CC0-1.0`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `Unlicense`.
+`0BSD`, `MIT`, `MIT-0`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `BSL-1.0`, `CC0-1.0`, `CDLA-Permissive-2.0`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `Unicode-DFS-2016`, `Unlicense`.
 
 ## 4. Local Checks Before Opening a PR
 
