@@ -1,0 +1,15 @@
+Kordet Enterprise Commercial License
+Copyright (c) 2026 mayank (dcryptoniun). All rights reserved.
+
+Files under this directory (`ee/`) are NOT licensed under the GNU Affero General
+Public License v3.0 (AGPL-3.0-only). They are proprietary software governed by
+a separate commercial license agreement.
+
+You may NOT copy, modify, redistribute, sublicense, compile for production use,
+or run software in `ee/` without a valid Kordet Enterprise commercial license
+issued by the copyright holder (`mayank`).
+
+The Kordet Community Edition under `crates/` remains independently licensed
+under AGPL-3.0-only and compiles with zero references to `ee/`.
+
+For licensing inquiries, contact the repository maintainer.
