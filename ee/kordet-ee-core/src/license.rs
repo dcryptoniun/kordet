@@ -2,8 +2,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -19,7 +19,7 @@ pub enum LicenseError {
     #[error("invalid cryptographic signature")]
     InvalidSignature,
     #[error("license expired on {0}")]
-    Expired(DateTime<Utc>),
+    Expired(Timestamp),
     #[error("seat limit exceeded: active={active}, max={max}")]
     SeatLimitExceeded { active: u32, max: u32 },
     #[error("feature '{0}' is not enabled by this license")]
@@ -41,8 +41,8 @@ pub struct LicensePayload {
     pub org_name: String,
     pub tier: EnterpriseTier,
     pub max_seats: u32,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub features: Vec<String>,
 }
 
@@ -62,7 +62,7 @@ pub fn sign_license(
 pub fn verify_license(
     token: &str,
     pubkey_bytes: &[u8; 32],
-    now: DateTime<Utc>,
+    now: Timestamp,
     grace_days: i64,
 ) -> Result<LicensePayload, LicenseError> {
     let parts: Vec<&str> = token.trim().split('.').collect();
@@ -92,7 +92,10 @@ pub fn verify_license(
     let payload: LicensePayload = serde_json::from_slice(&payload_json)
         .map_err(|e| LicenseError::Malformed(format!("invalid payload JSON: {e}")))?;
 
-    let deadline = payload.expires_at + Duration::days(grace_days.max(0));
+    let deadline = payload
+        .expires_at
+        .checked_add(SignedDuration::from_hours(grace_days.max(0) * 24))
+        .unwrap_or(payload.expires_at);
     if now > deadline {
         return Err(LicenseError::Expired(payload.expires_at));
     }
@@ -145,14 +148,16 @@ mod tests {
         let sk = SigningKey::from_bytes(&seed);
         let pk = sk.verifying_key().to_bytes();
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let payload = LicensePayload {
             license_id: "lic-001".into(),
             org_name: "Acme VFX".into(),
             tier: EnterpriseTier::SelfHostedEnterprise,
             max_seats: 25,
             issued_at: now,
-            expires_at: now + Duration::days(365),
+            expires_at: now
+                .checked_add(SignedDuration::from_hours(365 * 24))
+                .unwrap(),
             features: vec!["sso".into(), "audit_log".into(), "branding".into()],
         };
         let token = sign_license(&payload, &sk).unwrap();
@@ -164,7 +169,10 @@ mod tests {
         assert!(verified.require_feature("unknown").is_err());
 
         // Expired past grace period fails.
-        assert!(verify_license(&token, &pk, now + Duration::days(400), 14).is_err());
+        let future = now
+            .checked_add(SignedDuration::from_hours(400 * 24))
+            .unwrap();
+        assert!(verify_license(&token, &pk, future, 14).is_err());
 
         // Tampered payload fails signature check.
         let mut broken = token.clone();

@@ -11,6 +11,7 @@ cargo build --release -p kordet-cli -p kordet-gui
 
 cp target/release/kordet "$OUT_DIR/"
 cp target/release/kordet-gui "$OUT_DIR/"
+cp -r assets/icons "$OUT_DIR/icons"
 cp LICENSE README.md "$OUT_DIR/"
 
 tar -czf "dist/kordet-${VERSION}-linux-x86_64.tar.gz" -C dist "kordet-${VERSION}-linux-x86_64"

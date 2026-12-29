@@ -10,10 +10,7 @@ version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = [
-    # chrono is marked unmaintained (not a vulnerability/CVE). Planned migration to jiff/time.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice only; no security vulnerability" },
-]
+ignore = []
 
 [licenses]
 version = 2

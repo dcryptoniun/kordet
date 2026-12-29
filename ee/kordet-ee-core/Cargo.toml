@@ -1,6 +1,6 @@
 [package]
 name = "kordet-ee-core"
-description = "Kordet Enterprise (Phase 2 Self-Hosted) modules: offline Ed25519 licensing, OIDC/PKCE SSO, hash-chained audit logs, org policies, and white-label branding."
+description = "Kordet Enterprise (Phase 2 Self-Hosted) modules: offline Ed25519 licensing, OIDC/PKCE + JWKS SSO, hash-chained audit logs, org policies, runtime guard, and white-label branding."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,9 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
-chrono.workspace = true
 ed25519-dalek.workspace = true
+jiff.workspace = true
+p256.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

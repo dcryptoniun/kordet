@@ -1,6 +1,6 @@
 [package]
 name = "kordet-ee-admin"
-description = "Self-hosted administration CLI for Kordet Enterprise (license checks, audit chain verification, org policies, SSO PKCE)."
+description = "Self-hosted administration CLI for Kordet Enterprise (license checks, JWKS SSO verify, audit chain verification/export, org policies, white-label portal rendering)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,9 +12,11 @@ name = "kordet-ee-admin"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
+jiff.workspace = true
 kordet-ee-core.workspace = true
+rand.workspace = true
 serde_json.workspace = true
 toml.workspace = true

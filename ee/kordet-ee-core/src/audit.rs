@@ -1,6 +1,6 @@
 //! Tamper-evident append-only `BLAKE3` hash-chained audit logging (SIEM / NDJSON exportable).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -37,7 +37,7 @@ pub enum AuditAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub seq: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub actor: String,
     pub action: AuditAction,
     pub resource: String,
@@ -50,7 +50,7 @@ pub struct AuditEntry {
 impl AuditEntry {
     fn compute_hash(
         seq: u64,
-        timestamp: &DateTime<Utc>,
+        timestamp: &Timestamp,
         actor: &str,
         action: &AuditAction,
         resource: &str,
@@ -59,7 +59,7 @@ impl AuditEntry {
     ) -> Result<String, AuditError> {
         let canonical = serde_json::json!({
             "seq": seq,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": timestamp.to_string(),
             "actor": actor,
             "action": action,
             "resource": resource,
@@ -83,7 +83,7 @@ pub fn append_audit_event(
         fs::create_dir_all(parent)?;
     }
     let (next_seq, prev_hash) = read_tail(log_path)?;
-    let timestamp = Utc::now();
+    let timestamp = Timestamp::now();
     let entry_hash = AuditEntry::compute_hash(
         next_seq, &timestamp, actor, &action, resource, &metadata, &prev_hash,
     )?;
@@ -157,6 +157,15 @@ pub fn verify_audit_chain(log_path: &Path) -> Result<u64, AuditError> {
     Ok(expected_seq - 1)
 }
 
+/// Verifies the chain and exports normalized NDJSON suitable for SIEM ingestion.
+pub fn export_audit_ndjson(log_path: &Path) -> Result<String, AuditError> {
+    let _ = verify_audit_chain(log_path)?;
+    if !log_path.exists() {
+        return Ok(String::new());
+    }
+    Ok(fs::read_to_string(log_path)?)
+}
+
 fn read_tail(log_path: &Path) -> Result<(u64, String), AuditError> {
     if !log_path.exists() {
         return Ok((1, GENESIS_PREV_HASH.to_string()));
@@ -206,6 +215,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(verify_audit_chain(&path).unwrap(), 2);
+        assert_eq!(export_audit_ndjson(&path).unwrap().lines().count(), 2);
 
         // Tamper with line 1 and confirm detection.
         let content = fs::read_to_string(&path).unwrap();

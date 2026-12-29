@@ -1,11 +1,13 @@
 //! Kordet Enterprise self-hosted administration CLI (`kordet-ee-admin`).
 
-use chrono::Utc;
 use clap::{Parser, Subcommand};
+use ed25519_dalek::SigningKey;
+use jiff::Timestamp;
 use kordet_ee_core::{
-    AuditAction, DEFAULT_GRACE_DAYS, OidcConfig, OrgPolicy, TransferPolicyCheck,
-    append_audit_event, build_pkce_auth_request, inspect_license_unverified, verify_audit_chain,
-    verify_license,
+    AuditAction, BrandingConfig, DEFAULT_GRACE_DAYS, JwkSet, OidcConfig, OrgPolicy,
+    TransferPolicyCheck, append_audit_event, build_pkce_auth_request, export_audit_ndjson,
+    inspect_license_unverified, render_branded_receiver_html, verify_audit_chain,
+    verify_id_token_jwks, verify_license,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -23,12 +25,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect or verify an offline Ed25519-signed Kordet Enterprise license token.
+    /// Inspect, verify, or generate keys for offline Ed25519-signed license tokens.
     License {
         #[command(subcommand)]
         action: LicenseCmd,
     },
-    /// Append or verify tamper-evident BLAKE3 hash-chained audit logs.
+    /// Append, verify, or export tamper-evident BLAKE3 hash-chained audit logs.
     Audit {
         #[command(subcommand)]
         action: AuditCmd,
@@ -47,8 +49,16 @@ enum Commands {
         #[arg(long)]
         bucket: String,
     },
-    /// Generate a PKCE S256 OIDC authorization request from an OIDC config JSON file.
-    SsoPkce { oidc_json: PathBuf },
+    /// Render a white-label branded receiver portal HTML page from a branding TOML file.
+    BrandPortal {
+        branding_toml: PathBuf,
+        transfer_id: String,
+    },
+    /// OIDC/SSO helpers (PKCE generation and EdDSA/ES256 JWKS verification).
+    Sso {
+        #[command(subcommand)]
+        action: SsoCmd,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,11 +71,15 @@ enum LicenseCmd {
         #[arg(long)]
         pubkey_hex: String,
     },
+    Keygen,
 }
 
 #[derive(Debug, Subcommand)]
 enum AuditCmd {
     Verify {
+        log_path: PathBuf,
+    },
+    ExportNdjson {
         log_path: PathBuf,
     },
     Append {
@@ -76,6 +90,20 @@ enum AuditCmd {
         action: String,
         #[arg(long)]
         resource: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SsoCmd {
+    Pkce {
+        oidc_json: PathBuf,
+    },
+    VerifyJwt {
+        jwt: String,
+        #[arg(long)]
+        oidc_json: PathBuf,
+        #[arg(long)]
+        jwks_json: PathBuf,
     },
 }
 
@@ -92,10 +120,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let pk: [u8; 32] = raw
                     .try_into()
                     .map_err(|_| "pubkey_hex must decode to exactly 32 bytes")?;
-                let payload = verify_license(&token, &pk, Utc::now(), DEFAULT_GRACE_DAYS)?;
+                let payload = verify_license(&token, &pk, Timestamp::now(), DEFAULT_GRACE_DAYS)?;
                 println!(
                     "VALID license for '{}' (tier={:?}, max_seats={}, expires={})",
                     payload.org_name, payload.tier, payload.max_seats, payload.expires_at
+                );
+            }
+            LicenseCmd::Keygen => {
+                let mut seed = [0u8; 32];
+                rand::fill(&mut seed);
+                let sk = SigningKey::from_bytes(&seed);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "seed_hex": hex::encode(seed),
+                        "pubkey_hex": hex::encode(sk.verifying_key().to_bytes()),
+                    })
                 );
             }
         },
@@ -106,6 +146,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "OK: verified {count} hash-chained audit entries in {}",
                     log_path.display()
                 );
+            }
+            AuditCmd::ExportNdjson { log_path } => {
+                print!("{}", export_audit_ndjson(&log_path)?);
             }
             AuditCmd::Append {
                 log_path,
@@ -149,19 +192,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             println!("POLICY CHECK: ALLOWED");
         }
-        Commands::SsoPkce { oidc_json } => {
-            let raw = fs::read_to_string(&oidc_json)?;
-            let cfg: OidcConfig = serde_json::from_str(&raw)?;
-            let req = build_pkce_auth_request(&cfg)?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "authorization_url": req.authorization_url,
-                    "state": req.state,
-                    "code_challenge": req.code_challenge,
-                })
-            );
+        Commands::BrandPortal {
+            branding_toml,
+            transfer_id,
+        } => {
+            let raw = fs::read_to_string(&branding_toml)?;
+            let branding: BrandingConfig = toml::from_str(&raw)?;
+            print!("{}", render_branded_receiver_html(&transfer_id, &branding)?);
         }
+        Commands::Sso { action } => match action {
+            SsoCmd::Pkce { oidc_json } => {
+                let raw = fs::read_to_string(&oidc_json)?;
+                let cfg: OidcConfig = serde_json::from_str(&raw)?;
+                let req = build_pkce_auth_request(&cfg)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "authorization_url": req.authorization_url,
+                        "state": req.state,
+                        "code_challenge": req.code_challenge,
+                    })
+                );
+            }
+            SsoCmd::VerifyJwt {
+                jwt,
+                oidc_json,
+                jwks_json,
+            } => {
+                let cfg: OidcConfig = serde_json::from_str(&fs::read_to_string(&oidc_json)?)?;
+                let jwks: JwkSet = serde_json::from_str(&fs::read_to_string(&jwks_json)?)?;
+                let (claims, role) = verify_id_token_jwks(&jwt, &jwks, &cfg, None)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "valid": true,
+                        "sub": claims.sub,
+                        "email": claims.email,
+                        "role": role,
+                    })
+                );
+            }
+        },
     }
     Ok(())
 }
