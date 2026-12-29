@@ -1,0 +1,27 @@
+[package]
+name = "kordet-cli"
+description = "Native CLI binary (`kordet`) for resumable, zero-knowledge encrypted 2 TB+ file transfers over Cloudflare R2 / S3."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kordet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+kordet-core.workspace = true
+kordet-r2-setup.workspace = true
+kordet-theme.workspace = true
+rpassword.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
